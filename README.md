@@ -36,9 +36,6 @@
   [Cover Art Archive](https://coverartarchive.org) and [iTunes](https://performance-partners.apple.com/search-api)
   as a fallback, then choose which tags to apply before saving.
 - Sandboxed: AudioTag reaches only the folders and files you give it, and remembers them.
-- Checks for updates with [Sparkle](https://sparkle-project.org)
-  (**AudioTag › Check for Updates…**). On the second launch Sparkle asks whether
-  to check automatically. Releases are EdDSA-signed.
 
 ## Using AudioTag
 
@@ -114,8 +111,7 @@ the tests.
 ## CI builds
 
 The marketing version is `MARKETING_VERSION` in `Project.swift` (currently
-`0.1.1`). `CURRENT_PROJECT_VERSION` (`2`) is `CFBundleVersion`; Sparkle treats
-it as the monotonic build number, so it must increase on every release. GitHub
+`0.1.1`). `CURRENT_PROJECT_VERSION` (`2`) is `CFBundleVersion`. GitHub
 Actions builds two ad-hoc-signed packages on every push to `main`, pull
 request, manual run, and version tag (`v*`):
 
@@ -126,10 +122,7 @@ On a `v*` tag the files are `AudioTag-0.1.1-arm64.zip` (and `.dmg`); the tag
 must match `MARKETING_VERSION` or the workflow fails. Other builds append the
 short commit SHA, for example `AudioTag-0.1.1-abc1234-arm64.zip`. Download them
 from the workflow run's artifacts. On a `v*` tag the same files are attached to
-the [GitHub Release](https://github.com/foyoodo/AudioTag/releases), along with
-an EdDSA-signed `appcast.xml` for Sparkle (the universal zip is the update
-archive). A tag build fails if `SPARKLE_PUBLIC_ED_KEY` is empty or the
-`SPARKLE_ED_PRIVATE_KEY` repository secret is unset.
+the [GitHub Release](https://github.com/foyoodo/AudioTag/releases).
 
 The builds are not notarized. After moving the app to `/Applications`, allow it
 in **System Settings › Privacy & Security › Open Anyway**, or clear the
