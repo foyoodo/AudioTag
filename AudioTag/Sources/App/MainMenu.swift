@@ -58,6 +58,10 @@ enum MainMenu {
           item("Look Up Metadata…", #selector(MainWindowController.lookUpMetadata(_:)), "l"),
           .separator(),
           item("Rename", #selector(SidebarViewController.renameItem(_:))),
+          item(
+            "Remove from Opened Files",
+            #selector(TrackListViewController.removeFromOpenedFiles(_:))),
+          item("Clear Opened Files", #selector(MainSplitViewController.clearOpenedFiles(_:))),
           // Command-Delete.
           item("Move to Trash", #selector(TrackListViewController.moveToTrash(_:)), "\u{8}"),
         ]),

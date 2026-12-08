@@ -7,16 +7,26 @@
 
 import AppKit
 
-/// The sidebar's outline, where Return renames the file or folder selected, as in the Finder.
+/// The sidebar's outline, where Return renames the file or folder selected, as in the Finder,
+/// and Delete removes a folder from the sidebar or clears Opened Files.
 final class SidebarOutlineView: NSOutlineView {
   /// Told that Return was pressed.
   var onReturn: (() -> Bool)?
+  /// Told that Delete was pressed.
+  var onDelete: (() -> Bool)?
 
   override func keyDown(with event: NSEvent) {
     // Return, and Enter.
     if [36, 76].contains(event.keyCode),
       event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
       onReturn?() == true
+    {
+      return
+    }
+    // Delete (Backspace), and Forward Delete.
+    if [51, 117].contains(event.keyCode),
+      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+      onDelete?() == true
     {
       return
     }

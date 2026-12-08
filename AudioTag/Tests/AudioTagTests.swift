@@ -190,6 +190,148 @@ struct FileOperationsTests {
     undoManager.undo()
     #expect(exists("Album/song.mp3"))
   }
+
+  @Test("Trashing an opened file removes it from Opened Files, and undoing restores it")
+  func trashOpenedFile() throws {
+    let suiteName = "AudioTagTests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let sources = Sources(defaults: defaults)
+    let operations = FileOperations(library: library, sources: sources)
+    let url = folder.appending(path: "Album/song.mp3").standardizedFileURL
+    sources.add([url])
+    #expect(sources.containsFile(url))
+
+    try undoably { try operations.trash([url], undoManager: undoManager) }
+    #expect(!exists("Album/song.mp3"))
+    #expect(!sources.containsFile(url))
+
+    undoManager.undo()
+    #expect(exists("Album/song.mp3"))
+    #expect(sources.containsFile(url))
+
+    undoManager.redo()
+    #expect(!exists("Album/song.mp3"))
+    #expect(!sources.containsFile(url))
+  }
+
+  @Test("Moving an opened file into a sidebar folder absorbs it, and undoing restores it")
+  func moveOpenedFileIntoFolder() throws {
+    let suiteName = "AudioTagTests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let sources = Sources(defaults: defaults)
+    let operations = FileOperations(library: library, sources: sources)
+
+    let sidebarFolder = try operations.makeFolder(in: folder, undoManager: nil)
+    let looseURL = folder.appending(path: "loose.mp3").standardizedFileURL
+    try Data().write(to: looseURL)
+    sources.add([sidebarFolder, looseURL])
+    #expect(sources.folders.count == 1)
+    #expect(sources.containsFile(looseURL))
+
+    try undoably {
+      try operations.move([looseURL], into: sidebarFolder, undoManager: undoManager)
+    }
+    let movedURL = sidebarFolder.appending(path: "loose.mp3").standardizedFileURL
+    #expect(exists("untitled folder/loose.mp3"))
+    #expect(!sources.containsFile(looseURL))
+    #expect(!sources.containsFile(movedURL))
+
+    undoManager.undo()
+    #expect(exists("loose.mp3"))
+    #expect(sources.containsFile(looseURL))
+  }
+}
+
+@Suite("Sources")
+@MainActor
+final class SourcesTests {
+  private let folder: URL
+  private let suiteName = "SourcesTests.\(UUID())"
+  private let defaults: UserDefaults
+
+  init() throws {
+    folder =
+      FileManager.default.temporaryDirectory.appending(path: "SourcesTests/\(UUID())")
+      .standardizedFileURL
+    try FileManager.default.createDirectory(
+      at: folder.appending(path: "Album"), withIntermediateDirectories: true)
+    try Data().write(to: folder.appending(path: "Album/a.mp3"))
+    try Data().write(to: folder.appending(path: "Album/b.mp3"))
+    try Data().write(to: folder.appending(path: "loose.mp3"))
+    defaults = UserDefaults(suiteName: suiteName)!
+  }
+
+  deinit {
+    UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+    try? FileManager.default.removeItem(at: folder)
+  }
+
+  @Test("Loose files are session-only and legacy persisted file entries are pruned on restore")
+  func sessionOnlyFilesAndLegacyPruning() {
+    let loose = folder.appending(path: "loose.mp3").standardizedFileURL
+    let album = folder.appending(path: "Album").standardizedFileURL
+
+    let sources = Sources(defaults: defaults)
+    sources.add([album, loose])
+    #expect(sources.folders.count == 1)
+    #expect(sources.containsFile(loose))
+
+    let restored = Sources(defaults: defaults)
+    restored.restore()
+    #expect(restored.folders.map(\.url) == [album])
+    #expect(restored.files.isEmpty)
+
+    // Simulate legacy UserDefaults records containing an individually opened file.
+    var records = defaults.array(forKey: "Sources") as? [[String: Any]] ?? []
+    records.append(["path": loose.path, "isFolder": false])
+    defaults.set(records, forKey: "Sources")
+
+    let migrated = Sources(defaults: defaults)
+    migrated.restore()
+    #expect(migrated.files.isEmpty)
+    let persisted = defaults.array(forKey: "Sources") as? [[String: Any]] ?? []
+    #expect(persisted.allSatisfy { ($0["isFolder"] as? Bool) == true })
+  }
+
+  @Test("Adding a folder absorbs existing loose files inside it and skips future ones")
+  func folderAbsorbsLooseFiles() {
+    let insideA = folder.appending(path: "Album/a.mp3").standardizedFileURL
+    let insideB = folder.appending(path: "Album/b.mp3").standardizedFileURL
+    let loose = folder.appending(path: "loose.mp3").standardizedFileURL
+    let album = folder.appending(path: "Album").standardizedFileURL
+
+    let sources = Sources(defaults: defaults)
+    sources.add([insideA, loose])
+    #expect(sources.files.map(\.url) == [insideA, loose])
+
+    sources.add([album])
+    #expect(sources.folders.map(\.url) == [album])
+    #expect(sources.files.map(\.url) == [loose])
+
+    sources.add([insideB])
+    #expect(sources.files.map(\.url) == [loose])
+  }
+
+  @Test("Batch file removals leave folders untouched")
+  func batchRemoveFiles() {
+    let insideA = folder.appending(path: "Album/a.mp3").standardizedFileURL
+    let insideB = folder.appending(path: "Album/b.mp3").standardizedFileURL
+    let loose = folder.appending(path: "loose.mp3").standardizedFileURL
+
+    let sources = Sources(defaults: defaults)
+    sources.add([insideA, insideB, loose])
+    #expect(sources.files.count == 3)
+
+    sources.removeFiles(at: [insideA, loose])
+    #expect(sources.files.map(\.url) == [insideB])
+
+    sources.add([folder.appending(path: "Album")])
+    sources.removeAllFiles()
+    #expect(sources.files.isEmpty)
+    #expect(sources.folders.count == 1)
+  }
 }
 
 @Suite("Dates")

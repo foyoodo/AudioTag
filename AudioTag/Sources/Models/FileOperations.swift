@@ -18,9 +18,11 @@ final class FileOperations {
   static let movesKey = "moves"
 
   private let library: Library
+  private let sources: Sources?
 
-  nonisolated init(library: Library) {
+  nonisolated init(library: Library, sources: Sources? = nil) {
     self.library = library
+    self.sources = sources
   }
 
   /// Renames the file or folder, returning where it is now.
@@ -66,12 +68,16 @@ final class FileOperations {
     var trashed: [(from: URL, to: URL)] = []
     defer {
       if !trashed.isEmpty {
-        library.forget(trashed.map(\.from))
+        let trashedURLs = trashed.map(\.from)
+        let removedOpenedFiles = trashedURLs.filter { sources?.containsFile($0) == true }
+        sources?.removeFiles(at: removedOpenedFiles)
+        library.forget(trashedURLs)
         announce(folders: trashed.map { $0.from.deletingLastPathComponent() }, moves: [])
         // Undone, they're moved back out of the Trash.
         let restores = trashed.map { (from: $0.to, to: $0.from) }
         undoManager?.registerUndo(withTarget: self) { operations in
-          try? operations.move(restores, actionName: "Move to Trash", undoManager: undoManager)
+          try? operations.restoreFromTrash(
+            restores, openedFiles: removedOpenedFiles, undoManager: undoManager)
         }
         undoManager?.setActionName("Move to Trash")
       }
@@ -79,7 +85,9 @@ final class FileOperations {
     for url in urls {
       var trashedURL: NSURL?
       try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
-      if let trashedURL { trashed.append((url, trashedURL as URL)) }
+      if let trashedURL {
+        trashed.append((url.standardizedFileURL, (trashedURL as URL).standardizedFileURL))
+      }
     }
   }
 
@@ -87,7 +95,51 @@ final class FileOperations {
   private func move(
     _ moves: [(from: URL, to: URL)], actionName: String, undoManager: UndoManager?
   ) throws {
-    guard !moves.isEmpty else { return }
+    let moved = try moveFilesOnDisk(moves)
+    guard !moved.isEmpty else { return }
+    let movedOpened = moved.filter { sources?.containsFile($0.from) == true }
+    if !movedOpened.isEmpty {
+      sources?.removeFiles(at: movedOpened.map(\.from))
+      sources?.add(movedOpened.map(\.to))
+    }
+    library.filesDidMove(moved)
+    announce(
+      folders: moved.flatMap {
+        [$0.from.deletingLastPathComponent(), $0.to.deletingLastPathComponent()]
+      },
+      moves: moved)
+    let reversed = moved.reversed().map { (from: $0.to, to: $0.from) }
+    undoManager?.registerUndo(withTarget: self) { operations in
+      if (try? operations.move(reversed, actionName: actionName, undoManager: undoManager)) != nil,
+        !movedOpened.isEmpty
+      {
+        operations.sources?.add(movedOpened.map(\.from))
+      }
+    }
+    undoManager?.setActionName(actionName)
+  }
+
+  private func restoreFromTrash(
+    _ restores: [(from: URL, to: URL)], openedFiles: [URL], undoManager: UndoManager?
+  ) throws {
+    let restored = try moveFilesOnDisk(restores)
+    guard !restored.isEmpty else { return }
+    library.filesDidMove(restored)
+    if !openedFiles.isEmpty {
+      sources?.add(openedFiles)
+    }
+    announce(
+      folders: restored.map { $0.to.deletingLastPathComponent() },
+      moves: restored)
+    let trashedTargets = restored.map(\.to)
+    undoManager?.registerUndo(withTarget: self) { operations in
+      try? operations.trash(trashedTargets, undoManager: undoManager)
+    }
+    undoManager?.setActionName("Move to Trash")
+  }
+
+  private func moveFilesOnDisk(_ moves: [(from: URL, to: URL)]) throws -> [(from: URL, to: URL)] {
+    guard !moves.isEmpty else { return [] }
     var moved: [(from: URL, to: URL)] = []
     do {
       for (from, to) in moves {
@@ -98,17 +150,7 @@ final class FileOperations {
       for (from, to) in moved.reversed() { try? FileManager.default.moveItem(at: to, to: from) }
       throw error
     }
-    library.filesDidMove(moved)
-    announce(
-      folders: moved.flatMap {
-        [$0.from.deletingLastPathComponent(), $0.to.deletingLastPathComponent()]
-      },
-      moves: moved)
-    let reversed = moved.reversed().map { (from: $0.to, to: $0.from) }
-    undoManager?.registerUndo(withTarget: self) { operations in
-      try? operations.move(reversed, actionName: actionName, undoManager: undoManager)
-    }
-    undoManager?.setActionName(actionName)
+    return moved
   }
 
   private func make(_ folder: URL, undoManager: UndoManager?) throws {

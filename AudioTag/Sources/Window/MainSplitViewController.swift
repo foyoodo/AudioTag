@@ -21,11 +21,13 @@ final class MainSplitViewController: NSSplitViewController {
   var onSourceChange: ((TrackSource?) -> Void)?
   /// Told of the status line to show.
   var onStatusChange: ((String) -> Void)?
+  /// Asks whether to proceed when removing sources that contain unsaved edits.
+  var onConfirmRemoval: (([Track]) async -> Bool)?
 
   init(library: Library, sources: Sources) {
     self.library = library
     self.sources = sources
-    fileOperations = FileOperations(library: library)
+    fileOperations = FileOperations(library: library, sources: sources)
     sidebar = SidebarViewController(
       library: library, sources: sources, fileOperations: fileOperations,
       thumbnails: ArtworkThumbnails(pointSize: FileCell.iconSize))
@@ -41,6 +43,12 @@ final class MainSplitViewController: NSSplitViewController {
       if let file { trackList.select([file]) }
       onSourceChange?(source)
     }
+    sidebar.onRemoveFolder = { [weak self] url in
+      Task { await self?.removeFolder(url) }
+    }
+    sidebar.onClearOpenedFiles = { [weak self] in
+      Task { await self?.clearOpenedFiles() }
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(filesDidChange), name: FileOperations.didChangeNotification,
       object: fileOperations)
@@ -55,6 +63,9 @@ final class MainSplitViewController: NSSplitViewController {
     }
     trackList.onOpen = { [weak self] urls in
       self?.open(urls)
+    }
+    trackList.onRemoveOpenedFiles = { [weak self] urls in
+      Task { await self?.removeOpenedFiles(urls) }
     }
   }
 
@@ -116,13 +127,52 @@ final class MainSplitViewController: NSSplitViewController {
   @objc func newFolder(_ sender: Any?) {
     sidebar.newFolder(sender)
   }
+
+  @objc func removeFromOpenedFiles(_ sender: Any?) {
+    Task { await removeOpenedFiles(trackList.selectedTracks.map(\.url)) }
+  }
+
+  @objc func clearOpenedFiles(_ sender: Any?) {
+    Task { await clearOpenedFiles() }
+  }
+
+  func removeOpenedFiles(_ urls: [URL]) async {
+    let targets = urls.map(\.standardizedFileURL).filter { sources.containsFile($0) }
+    guard !targets.isEmpty else { return }
+    let affected = library.knownTracks(at: targets)
+    guard await onConfirmRemoval?(affected) ?? true else { return }
+    sources.removeFiles(at: targets)
+    library.forget(targets)
+  }
+
+  func clearOpenedFiles() async {
+    await removeOpenedFiles(sources.files.map(\.url))
+  }
+
+  func removeFolder(_ url: URL) async {
+    let url = url.standardizedFileURL
+    let otherFolders = sources.folders.filter { $0.isAvailable && $0.url != url }.map(\.url)
+    let leaving = library.knownTracks(at: [url]).filter { track in
+      let path = track.url.path
+      return !otherFolders.contains { path == $0.path || path.hasPrefix($0.path + "/") }
+    }
+    guard await onConfirmRemoval?(leaving) ?? true else { return }
+    sources.remove(url)
+    library.forget(leaving.map(\.url))
+  }
 }
 
 extension MainSplitViewController: NSMenuItemValidation {
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(newFolder(_:)): sidebar.selectedFolder != nil
-    default: true
+    case #selector(newFolder(_:)):
+      sidebar.selectedFolder != nil
+    case #selector(removeFromOpenedFiles(_:)):
+      trackList.selectedTracks.contains { sources.containsFile($0.url) }
+    case #selector(clearOpenedFiles(_:)):
+      !sources.files.isEmpty
+    default:
+      true
     }
   }
 }

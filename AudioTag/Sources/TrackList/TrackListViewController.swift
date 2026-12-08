@@ -12,7 +12,7 @@ final class TrackListViewController: NSViewController {
   private let library: Library
   private let sources: Sources
   private let fileOperations: FileOperations
-  private let tableView = NSTableView()
+  private let tableView = TrackTableView()
   private let emptyState = EmptyStateView(
     symbolName: "folder.badge.plus", title: "",
     button: NSButton(
@@ -35,6 +35,8 @@ final class TrackListViewController: NSViewController {
   var onStatusChange: ((String) -> Void)?
   /// Told of files dropped onto the list.
   var onOpen: (([URL]) -> Void)?
+  /// Told to remove individually opened files from Opened Files.
+  var onRemoveOpenedFiles: (([URL]) -> Void)?
 
   /// Shows only the tracks whose name, title, artist or album contains it.
   var filter = "" {
@@ -88,6 +90,13 @@ final class TrackListViewController: NSViewController {
     tableView.autosaveTableColumns = true
     tableView.registerForDraggedTypes([.fileURL])
     tableView.setDraggingSourceOperationMask(.copy, forLocal: false)
+    tableView.onDelete = { [weak self] in
+      guard let self else { return false }
+      let urls = selectedTracks.map(\.url).filter { sources.containsFile($0) }
+      guard !urls.isEmpty else { return false }
+      onRemoveOpenedFiles?(urls)
+      return true
+    }
 
     let headerMenu = NSMenu()
     headerMenu.delegate = self
@@ -272,6 +281,9 @@ final class TrackListViewController: NSViewController {
     }
     tableView.selectRowIndexes(
       IndexSet(rows.indices.filter { selected.contains(rows[$0]) }), byExtendingSelection: false)
+    if Set(selectedTracks) != selected {
+      onSelectionChange?(selectedTracks)
+    }
     updateEmptyState()
     updateStatus()
   }
@@ -351,7 +363,8 @@ final class TrackListViewController: NSViewController {
     let selected = Set(selectedTracks)
     let listed = Set(tracks)
     let added = changed.filter { $0.isModified && !listed.contains($0) }
-    let removed = Set(changed.filter { !$0.isModified && !selected.contains($0) })
+    let removed = Set(
+      changed.filter { !library.contains($0) || (!$0.isModified && !selected.contains($0)) })
     guard !added.isEmpty || !removed.isEmpty else { return }
     tracks = (tracks.filter { !removed.contains($0) } + added)
       .sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
@@ -389,6 +402,16 @@ final class TrackListViewController: NSViewController {
     let urls = clickedTracks.map(\.url)
     let window = view.window
     Task { await fileOperations.trash(urls, from: window) }
+  }
+
+  @objc func removeFromOpenedFiles(_ sender: Any?) {
+    let urls = clickedTracks.map(\.url).filter { sources.containsFile($0) }
+    guard !urls.isEmpty else { return }
+    onRemoveOpenedFiles?(urls)
+  }
+
+  @objc func delete(_ sender: Any?) {
+    removeFromOpenedFiles(sender)
   }
 
   @objc private func showInFinder(_ sender: Any?) {
@@ -669,7 +692,17 @@ extension TrackListViewController: NSMenuDelegate {
     menu.addItem(
       withTitle: "Show in Finder", action: #selector(showInFinder(_:)), keyEquivalent: ""
     ).target = self
+    let openedCount = tracks.count { sources.containsFile($0.url) }
     menu.addItem(.separator())
+    if openedCount > 0 {
+      let title =
+        openedCount == tracks.count
+        ? "Remove from Opened Files"
+        : "Remove \(openedCount) Opened \(openedCount == 1 ? "File" : "Files")"
+      menu.addItem(
+        withTitle: title, action: #selector(removeFromOpenedFiles(_:)), keyEquivalent: ""
+      ).target = self
+    }
     menu.addItem(
       withTitle: "Move to Trash", action: #selector(moveToTrash(_:)), keyEquivalent: ""
     ).target = self
@@ -679,8 +712,27 @@ extension TrackListViewController: NSMenuDelegate {
 extension TrackListViewController: NSMenuItemValidation {
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(moveToTrash(_:)): !clickedTracks.isEmpty
-    default: true
+    case #selector(moveToTrash(_:)):
+      !clickedTracks.isEmpty
+    case #selector(removeFromOpenedFiles(_:)), #selector(NSText.delete(_:)):
+      clickedTracks.contains { sources.containsFile($0.url) }
+    default:
+      true
     }
+  }
+}
+
+private final class TrackTableView: NSTableView {
+  var onDelete: (() -> Bool)?
+
+  override func keyDown(with event: NSEvent) {
+    // Delete (Backspace), and Forward Delete.
+    if [51, 117].contains(event.keyCode),
+      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+      onDelete?() == true
+    {
+      return
+    }
+    super.keyDown(with: event)
   }
 }

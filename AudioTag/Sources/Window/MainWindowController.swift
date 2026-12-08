@@ -42,6 +42,9 @@ final class MainWindowController: NSWindowController {
     window.center()
     super.init(window: window)
     window.delegate = self
+    splitViewController.onConfirmRemoval = { [weak self] tracks in
+      await self?.confirmSavingOrDiscarding(tracks) ?? true
+    }
 
     let toolbar = NSToolbar(identifier: "Main")
     toolbar.delegate = self
@@ -104,36 +107,43 @@ final class MainWindowController: NSWindowController {
     return stillFailing.isEmpty && savable.count == failures.count
   }
 
-  /// Asks whether to save the files edited before they're closed; tells `completion` whether
-  /// to go on closing them, once they're saved or their edits discarded.
-  func confirmClosing(_ completion: @escaping (Bool) -> Void) {
+  /// Asks whether to save the edited tracks before removing or closing them; returns whether
+  /// the caller should proceed, once saved or discarded.
+  func confirmSavingOrDiscarding(_ tracks: [Track]) async -> Bool {
     commitEditing()
-    let tracks = library.modifiedTracks
-    guard !tracks.isEmpty, let window else {
-      completion(true)
-      return
-    }
+    let edited = tracks.filter(\.isModified)
+    guard !edited.isEmpty, let window else { return true }
     let alert = NSAlert()
     alert.messageText =
-      tracks.count == 1
-      ? "Do you want to save the changes made to “\(tracks[0].name)”?"
-      : "Do you want to save the changes made to \(tracks.count) files?"
+      edited.count == 1
+      ? "Do you want to save the changes made to “\(edited[0].name)”?"
+      : "Do you want to save the changes made to \(edited.count) files?"
     alert.informativeText = "Your changes will be lost if you don’t save them."
     alert.addButton(withTitle: "Save")
     alert.addButton(withTitle: "Cancel")
     let discard = alert.addButton(withTitle: "Don’t Save")
     discard.hasDestructiveAction = true
-    alert.beginSheetModal(for: window) { [self] response in
-      switch response {
-      case .alertFirstButtonReturn:
-        Task { completion(await save(tracks)) }
-      case .alertThirdButtonReturn:
-        library.revert(tracks)
-        completion(true)
-      default:
-        completion(false)
-      }
+    switch await alert.beginSheetModal(for: window) {
+    case .alertFirstButtonReturn:
+      return await save(edited)
+    case .alertThirdButtonReturn:
+      library.revert(edited)
+      return true
+    default:
+      return false
     }
+  }
+
+  /// Asks whether to save the files edited before they're closed; tells `completion` whether
+  /// to go on closing them, once they're saved or their edits discarded.
+  func confirmClosing(_ completion: @escaping (Bool) -> Void) {
+    commitEditing()
+    let tracks = library.modifiedTracks
+    guard !tracks.isEmpty else {
+      completion(true)
+      return
+    }
+    Task { completion(await confirmSavingOrDiscarding(tracks)) }
   }
 
   /// Applies the text being edited by ending its editing: a table cell's, which is applied only

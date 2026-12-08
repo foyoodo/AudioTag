@@ -8,7 +8,8 @@
 import Foundation
 
 /// The folders and files the user gave AudioTag, which are all it can reach in its sandbox.
-/// Each is kept as a security-scoped bookmark, so it can be reached again after a relaunch.
+/// Folders are kept as security-scoped bookmarks so they can be reached again after a relaunch;
+/// individually opened files are kept for the current session.
 @MainActor
 final class Sources {
   static let didChangeNotification = Notification.Name("SourcesDidChange")
@@ -24,6 +25,7 @@ final class Sources {
   }
 
   private nonisolated static let defaultsKey = "Sources"
+  private let defaults: UserDefaults
 
   private(set) var entries: [Entry] = [] {
     didSet {
@@ -32,22 +34,31 @@ final class Sources {
     }
   }
 
-  nonisolated init() {}
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+  }
 
   var folders: [Entry] { entries.filter(\.isFolder) }
   var files: [Entry] { entries.filter { !$0.isFolder } }
 
-  /// Resolves the bookmarks kept, and starts reaching what they point to.
+  func containsFile(_ url: URL) -> Bool {
+    let url = url.standardizedFileURL
+    return entries.contains { !$0.isFolder && $0.url == url }
+  }
+
+  /// Resolves the folder bookmarks kept, and starts reaching what they point to.
   func restore() {
-    let saved = UserDefaults.standard.array(forKey: Self.defaultsKey) as? [[String: Any]] ?? []
+    let saved = defaults.array(forKey: Self.defaultsKey) as? [[String: Any]] ?? []
     var entries: [Entry] = []
     for record in saved {
-      guard let path = record["path"] as? String, let isFolder = record["isFolder"] as? Bool else {
+      guard let path = record["path"] as? String, let isFolder = record["isFolder"] as? Bool,
+        isFolder
+      else {
         continue
       }
-      let fallback = URL(filePath: path, directoryHint: isFolder ? .isDirectory : .notDirectory)
+      let fallback = URL(filePath: path, directoryHint: .isDirectory)
       guard let bookmark = record["bookmark"] as? Data else {
-        entries.append(Entry(url: fallback, isFolder: isFolder, isAvailable: false, bookmark: nil))
+        entries.append(Entry(url: fallback, isFolder: true, isAvailable: false, bookmark: nil))
         continue
       }
       var isStale = false
@@ -59,13 +70,13 @@ final class Sources {
           || FileManager.default.isReadableFile(atPath: url.path)
       else {
         entries.append(
-          Entry(url: fallback, isFolder: isFolder, isAvailable: false, bookmark: bookmark))
+          Entry(url: fallback, isFolder: true, isAvailable: false, bookmark: bookmark))
         continue
       }
       let renewed = isStale ? Self.bookmark(for: url) ?? bookmark : bookmark
       entries.append(
         Entry(
-          url: url.standardizedFileURL, isFolder: isFolder, isAvailable: true, bookmark: renewed))
+          url: url.standardizedFileURL, isFolder: true, isAvailable: true, bookmark: renewed))
     }
     self.entries = entries
   }
@@ -78,37 +89,80 @@ final class Sources {
     }?.url
   }
 
-  /// Keeps the folders and files the user just gave, which AudioTag can reach for now, to reach
-  /// them later too. Those in a folder kept already are left out, as is what can't be kept.
+  /// Keeps the folders and files the user just gave, absorbing any loose files that fall inside
+  /// a newly added folder and leaving out files already covered by a kept folder.
   func add(_ urls: [URL]) {
     var entries = entries
-    for url in urls.map(\.standardizedFileURL) {
+    let standardized = urls.map(\.standardizedFileURL)
+    let folders = standardized.filter {
+      (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+    let files = standardized.filter {
+      (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
+    }
+
+    for url in folders {
       guard !entries.contains(where: { $0.url == url }),
         !entries.contains(where: {
           $0.isFolder && $0.isAvailable && url.path.hasPrefix($0.url.path + "/")
         })
       else { continue }
-      let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
       guard let bookmark = Self.bookmark(for: url) else { continue }
       _ = url.startAccessingSecurityScopedResource()
-      entries.append(Entry(url: url, isFolder: isFolder, isAvailable: true, bookmark: bookmark))
+      entries.removeAll { !$0.isFolder && $0.url.path.hasPrefix(url.path + "/") }
+      entries.append(Entry(url: url, isFolder: true, isAvailable: true, bookmark: bookmark))
     }
+
+    for url in files {
+      guard !entries.contains(where: { $0.url == url }),
+        !entries.contains(where: {
+          $0.isFolder && $0.isAvailable && url.path.hasPrefix($0.url.path + "/")
+        })
+      else { continue }
+      entries.append(Entry(url: url, isFolder: false, isAvailable: true, bookmark: nil))
+    }
+
     if entries != self.entries { self.entries = entries }
   }
 
   func remove(_ url: URL) {
-    guard let entry = entries.first(where: { $0.url == url }) else { return }
-    if entry.isAvailable { url.stopAccessingSecurityScopedResource() }
-    entries.removeAll { $0.url == url }
+    remove([url])
+  }
+
+  func remove(_ urls: [URL]) {
+    let targets = Set(urls.map(\.standardizedFileURL))
+    guard !targets.isEmpty else { return }
+    var changed = false
+    for entry in entries where targets.contains(entry.url) {
+      changed = true
+      if entry.isFolder, entry.isAvailable, entry.bookmark != nil {
+        entry.url.stopAccessingSecurityScopedResource()
+      }
+    }
+    guard changed else { return }
+    entries.removeAll { targets.contains($0.url) }
+  }
+
+  func removeFiles(at urls: [URL]) {
+    let targets = Set(urls.map(\.standardizedFileURL))
+    guard !targets.isEmpty,
+      entries.contains(where: { !$0.isFolder && targets.contains($0.url) })
+    else { return }
+    entries.removeAll { !$0.isFolder && targets.contains($0.url) }
+  }
+
+  func removeAllFiles() {
+    guard entries.contains(where: { !$0.isFolder }) else { return }
+    entries.removeAll { !$0.isFolder }
   }
 
   private func save() {
-    let records: [[String: Any]] = entries.map { entry in
-      var record: [String: Any] = ["path": entry.url.path, "isFolder": entry.isFolder]
+    let records: [[String: Any]] = entries.filter(\.isFolder).map { entry in
+      var record: [String: Any] = ["path": entry.url.path, "isFolder": true]
       record["bookmark"] = entry.bookmark
       return record
     }
-    UserDefaults.standard.set(records, forKey: Self.defaultsKey)
+    defaults.set(records, forKey: Self.defaultsKey)
   }
 
   private static func bookmark(for url: URL) -> Data? {

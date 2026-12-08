@@ -50,6 +50,10 @@ final class SidebarViewController: NSViewController {
 
   /// Told of the source selected, and of the file, where a file is: its folder is the source.
   var onSelect: ((TrackSource?, URL?) -> Void)?
+  /// Told to remove a folder from the sidebar.
+  var onRemoveFolder: ((URL) -> Void)?
+  /// Told to clear all individually opened files.
+  var onClearOpenedFiles: (() -> Void)?
 
   init(
     library: Library, sources: Sources, fileOperations: FileOperations,
@@ -101,6 +105,7 @@ final class SidebarViewController: NSViewController {
     outlineView.setDraggingSourceOperationMask(.move, forLocal: true)
     outlineView.setDraggingSourceOperationMask(.copy, forLocal: false)
     outlineView.onReturn = { [weak self] in self?.renameSelection() ?? false }
+    outlineView.onDelete = { [weak self] in self?.deleteSelection() ?? false }
 
     let menu = NSMenu()
     menu.delegate = self
@@ -158,7 +163,8 @@ final class SidebarViewController: NSViewController {
   // MARK: Selecting
 
   /// Selects the source, showing the folders a folder is in.
-  func select(_ source: TrackSource) {
+  @discardableResult
+  func select(_ source: TrackSource) -> Bool {
     switch source {
     case .folder(let folder): reveal(folder)
     default: select(item: sourceItems.first { $0.source == source })
@@ -166,7 +172,8 @@ final class SidebarViewController: NSViewController {
   }
 
   /// Selects the node of a file or folder, showing the folders it's in.
-  func reveal(_ url: URL) {
+  @discardableResult
+  func reveal(_ url: URL) -> Bool {
     select(item: revealedNode(for: url))
   }
 
@@ -182,11 +189,13 @@ final class SidebarViewController: NSViewController {
     select(item: node)
   }
 
-  private func select(item: Any?) {
+  @discardableResult
+  private func select(item: Any?) -> Bool {
     let row = outlineView.row(forItem: item)
-    guard row >= 0 else { return }
+    guard row >= 0 else { return false }
     outlineView.selectRowIndexes([row], byExtendingSelection: false)
     outlineView.scrollRowToVisible(row)
+    return true
   }
 
   /// Lists the selected folder's contents afresh.
@@ -244,12 +253,13 @@ final class SidebarViewController: NSViewController {
     }
     outlineView.reloadData()
     for section in Section.allCases { outlineView.expandItem(section.rawValue) }
-    switch selected {
-    case let node as FileNode: reveal(node.url)
-    case let item as SourceItem: select(item.source)
-    default: break
-    }
-    if outlineView.selectedRow < 0 { select(.allFiles) }
+    let reselected: Bool =
+      switch selected {
+      case let node as FileNode: reveal(node.url)
+      case let item as SourceItem: select(item.source)
+      default: false
+      }
+    if !reselected || outlineView.selectedRow < 0 { select(.allFiles) }
   }
 
   @objc private func sourcesDidChange() {
@@ -381,7 +391,29 @@ final class SidebarViewController: NSViewController {
 
   @objc private func removeFolder(_ sender: Any?) {
     guard let node = targetNode, node.isRoot else { return }
-    sources.remove(node.url)
+    onRemoveFolder?(node.url)
+  }
+
+  @objc private func clearOpenedFiles(_ sender: Any?) {
+    onClearOpenedFiles?()
+  }
+
+  @objc func delete(_ sender: Any?) {
+    _ = deleteSelection()
+  }
+
+  @discardableResult
+  private func deleteSelection() -> Bool {
+    switch selectedItem {
+    case let item as SourceItem where item.source == .openedFiles:
+      onClearOpenedFiles?()
+      return true
+    case let node as FileNode where node.isRoot:
+      onRemoveFolder?(node.url)
+      return true
+    default:
+      return false
+    }
   }
 }
 
@@ -393,6 +425,14 @@ extension SidebarViewController: NSMenuItemValidation {
       return node.map { !$0.isRoot && $0.isAvailable } ?? false
     case #selector(newFolder(_:)):
       return node?.isAvailable ?? false
+    case #selector(clearOpenedFiles(_:)):
+      return !sources.files.isEmpty
+    case #selector(NSText.delete(_:)):
+      switch selectedItem {
+      case let item as SourceItem: return item.source == .openedFiles
+      case let node as FileNode: return node.isRoot
+      default: return false
+      }
     default:
       return true
     }
@@ -670,7 +710,15 @@ extension SidebarViewController: NSOutlineViewDelegate {
 extension SidebarViewController: NSMenuDelegate {
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
-    guard let node = outlineView.item(atRow: outlineView.clickedRow) as? FileNode else { return }
+    let clickedItem = outlineView.item(atRow: outlineView.clickedRow)
+    if let item = clickedItem as? SourceItem, item.source == .openedFiles {
+      menu.addItem(
+        withTitle: "Clear Opened Files", action: #selector(clearOpenedFiles(_:)),
+        keyEquivalent: ""
+      ).target = self
+      return
+    }
+    guard let node = clickedItem as? FileNode else { return }
     func add(_ title: String, _ action: Selector) {
       menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
     }

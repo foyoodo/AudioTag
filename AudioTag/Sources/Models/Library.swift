@@ -46,7 +46,12 @@ final class Library {
 
   /// The tracks known of the files at, or in, the URLs.
   func knownTracks(at urls: [URL]) -> [Track] {
-    tracks.filter { url, _ in urls.contains { Self.url(url, isAtOrIn: $0) } }.map(\.value)
+    let urls = urls.map(\.standardizedFileURL)
+    return tracks.filter { url, _ in urls.contains { Self.url(url, isAtOrIn: $0) } }.map(\.value)
+  }
+
+  func contains(_ track: Track) -> Bool {
+    tracks[track.url] === track
   }
 
   /// Follows files and folders moved or renamed: the tracks of the files at, or in, each
