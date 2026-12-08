@@ -23,6 +23,7 @@ final class Library {
   private nonisolated static let listedParts: ReadOptions = [.audioProperties, .nativeTags]
 
   private var tracks: [URL: Track] = [:]
+  private var pictureReads: [Track: Task<Void, Never>] = [:]
 
   nonisolated init() {}
 
@@ -119,17 +120,30 @@ final class Library {
     progress(count)
   }
 
-  /// Reads the pictures of those of the tracks whose pictures haven't been.
+  /// Reads the pictures of those of the tracks whose pictures haven't been, coalescing
+  /// concurrent requests for the same tracks.
   func readPictures(of tracks: [Track]) async {
-    let unread = tracks.filter { $0.isRead && $0.pictures == nil }
-    guard !unread.isEmpty else { return }
-    let read = { @Sendable (file: AudioFile) throws(AudioFileError) in
-      try file.read(.pictures).pictures
+    let needed = tracks.filter { $0.isRead && $0.pictures == nil }
+    guard !needed.isEmpty else { return }
+    var tasks = Set(needed.compactMap { pictureReads[$0] })
+    let toRead = needed.filter { pictureReads[$0] == nil }
+    if !toRead.isEmpty {
+      let read = { @Sendable (file: AudioFile) throws(AudioFileError) in
+        try file.read(.pictures).pictures
+      }
+      let task = Task {
+        defer {
+          for track in toRead { pictureReads.removeValue(forKey: track) }
+        }
+        await perform(on: toRead, read) { track, result in
+          track.didReadPictures((try? result.get()) ?? [])
+        }
+        announce(toRead)
+      }
+      for track in toRead { pictureReads[track] = task }
+      tasks.insert(task)
     }
-    await perform(on: unread, read) { track, result in
-      track.didReadPictures((try? result.get()) ?? [])
-    }
-    announce(unread)
+    for task in tasks { await task.value }
   }
 
   /// Lets go of the pictures of every track but `tracks`, unless they're edited.

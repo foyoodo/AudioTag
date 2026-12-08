@@ -20,14 +20,13 @@ final class PicturesViewController: NSViewController, TrackInspecting {
   /// The pictures the rows show, which edits are made to.
   private var shownPictures: [Picture]?
   private var readTask: Task<Void, Never>?
+  private var readingTracks: [Track] = []
 
   var tracks: [Track] = [] {
     didSet {
       guard tracks != oldValue else { return }
       reload()
-      readTask?.cancel()
-      let tracks = tracks
-      readTask = Task { [library] in await library.readPictures(of: tracks) }
+      readPictures()
     }
   }
 
@@ -117,7 +116,7 @@ final class PicturesViewController: NSViewController, TrackInspecting {
 
   private func noteText(isEditable: Bool) -> String {
     let read = tracks.filter(\.isRead)
-    if read.contains(where: { $0.pictures == nil }) { return "" }
+    if read.isEmpty || read.contains(where: { $0.pictures == nil }) { return "" }
     if commonPictures == nil { return "The files selected have different pictures." }
     if commonPictures?.isEmpty == true, !isEditable { return "No pictures." }
     let formats = Set(read.compactMap { $0.metadata?.format })
@@ -159,11 +158,34 @@ final class PicturesViewController: NSViewController, TrackInspecting {
     }
   }
 
+  private func readPictures() {
+    let unread = tracks.filter { $0.isRead && $0.pictures == nil }
+    guard !unread.isEmpty else {
+      readTask?.cancel()
+      readTask = nil
+      readingTracks = []
+      return
+    }
+    guard readTask == nil || readingTracks != unread else { return }
+    readTask?.cancel()
+    readingTracks = unread
+    readTask = Task { [weak self, library] in
+      await library.readPictures(of: unread)
+      guard !Task.isCancelled, let self else { return }
+      readTask = nil
+      readingTracks = []
+      reload()
+    }
+  }
+
   @objc private func tracksDidChange(_ notification: Notification) {
     guard let changed = notification.userInfo?[Library.tracksKey] as? [Track],
       !Set(changed).isDisjoint(with: tracks)
     else { return }
     reload()
+    if tracks.contains(where: { $0.isRead && $0.pictures == nil }) {
+      readPictures()
+    }
   }
 }
 

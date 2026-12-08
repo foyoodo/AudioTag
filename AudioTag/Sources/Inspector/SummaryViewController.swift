@@ -19,6 +19,7 @@ final class SummaryViewController: NSViewController, TrackInspecting {
   private let detailField = NSTextField(labelWithString: "")
   private let artworkField = NSTextField(labelWithString: "")
   private var artworkTask: Task<Void, Never>?
+  private var readingTracks: [Track] = []
 
   var tracks: [Track] = [] {
     didSet {
@@ -119,12 +120,18 @@ final class SummaryViewController: NSViewController, TrackInspecting {
         ? [artists.count == 1 ? artists.first : nil, albums.first].compactMap(\.self)
           .filter { !$0.isEmpty }.joined(separator: " — ")
         : "Multiple Albums"
-      let kinds = Set(read.compactMap { $0.metadata?.kind })
-      let duration = read.reduce(0) { $0 + ($1.metadata?.properties?.duration ?? 0) }
-      let readOnly = read.count(where: { !$0.isWritable })
-      var details = [kinds.count == 1 ? kinds.first! : "Multiple Kinds", Format.duration(duration)]
-      if readOnly > 0 { details.append("\(readOnly) read only") }
-      detailField.stringValue = details.joined(separator: " · ")
+      if read.isEmpty {
+        detailField.stringValue = ""
+      } else {
+        let kinds = Set(read.compactMap { $0.metadata?.kind })
+        let duration = read.reduce(0) { $0 + ($1.metadata?.properties?.duration ?? 0) }
+        let readOnly = read.count(where: { !$0.isWritable })
+        var details = [
+          kinds.count == 1 ? kinds.first! : "Multiple Kinds", Format.duration(duration),
+        ]
+        if readOnly > 0 { details.append("\(readOnly) read only") }
+        detailField.stringValue = details.joined(separator: " · ")
+      }
     }
     subtitleField.isHidden = subtitleField.stringValue.isEmpty
     updateArtwork()
@@ -163,11 +170,21 @@ final class SummaryViewController: NSViewController, TrackInspecting {
   }
 
   private func readPictures() {
+    let unread = tracks.filter { $0.isRead && $0.pictures == nil }
+    guard !unread.isEmpty else {
+      artworkTask?.cancel()
+      artworkTask = nil
+      readingTracks = []
+      return
+    }
+    guard artworkTask == nil || readingTracks != unread else { return }
     artworkTask?.cancel()
-    let tracks = tracks
-    artworkTask = Task { [library] in
-      await library.readPictures(of: tracks)
-      guard !Task.isCancelled else { return }
+    readingTracks = unread
+    artworkTask = Task { [weak self, library] in
+      await library.readPictures(of: unread)
+      guard !Task.isCancelled, let self else { return }
+      artworkTask = nil
+      readingTracks = []
       updateArtwork()
     }
   }
@@ -177,5 +194,8 @@ final class SummaryViewController: NSViewController, TrackInspecting {
       !Set(changed).isDisjoint(with: tracks)
     else { return }
     reload()
+    if tracks.contains(where: { $0.isRead && $0.pictures == nil }) {
+      readPictures()
+    }
   }
 }

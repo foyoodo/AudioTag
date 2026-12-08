@@ -5,6 +5,7 @@
 //  Created by foyoodo on 21/10/2026.
 //
 
+import AppKit
 import Foundation
 import TagLib
 import Testing
@@ -515,5 +516,77 @@ struct TagDateTests {
     #expect(TagField.title.normalized("soon") == "soon")
     let tags: Tags = ["DATE": ["2021-06-01 08:30:15"]]
     #expect(TagField.date.value(in: tags) == "2021-06-01T08:30:15")
+  }
+}
+
+@Suite("Inspector pictures")
+@MainActor
+final class InspectorPicturesTests {
+  private let folder: URL
+
+  init() throws {
+    folder =
+      FileManager.default.temporaryDirectory.appending(path: "InspectorPicturesTests/\(UUID())")
+      .standardizedFileURL
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  }
+
+  deinit {
+    try? FileManager.default.removeItem(at: folder)
+  }
+
+  private func labelTexts(in view: NSView) -> [String] {
+    var result: [String] = []
+    if let field = view as? NSTextField { result.append(field.stringValue) }
+    for subview in view.subviews { result.append(contentsOf: labelTexts(in: subview)) }
+    return result
+  }
+
+  @Test("Covers load automatically when a selected unread track finishes reading")
+  func loadsCoverAfterInitialRead() async throws {
+    let fixture = URL(filePath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appending(path: "Frameworks/TagLib-Swift/Sources/CTagLib/taglib/tests/data/xing.mp3")
+    let url = folder.appending(path: "song.mp3").standardizedFileURL
+    try FileManager.default.copyItem(at: fixture, to: url)
+
+    let cover = Picture(
+      data: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]), mimeType: "image/png")
+    try AudioFile(url: url).write(tags: Tags(), pictures: [cover])
+
+    let library = Library()
+    let track = library.track(for: url)
+    let summary = SummaryViewController(library: library)
+    let pictures = PicturesViewController(library: library)
+    _ = summary.view
+    _ = pictures.view
+
+    summary.tracks = [track]
+    pictures.tracks = [track]
+
+    #expect(!labelTexts(in: pictures.view).contains("The files selected have different pictures."))
+
+    await library.read([track])
+
+    for _ in 0..<200 where track.pictures == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+
+    #expect(track.isRead)
+    #expect(track.artwork?.data == cover.data)
+    #expect(!labelTexts(in: pictures.view).contains("The files selected have different pictures."))
+  }
+
+  @Test("Summary does not show placeholder kind/duration while multiple tracks are unread")
+  func unreadMultiSelectionSummary() throws {
+    let library = Library()
+    let trackA = library.track(for: folder.appending(path: "a.mp3"))
+    let trackB = library.track(for: folder.appending(path: "b.mp3"))
+    let summary = SummaryViewController(library: library)
+    _ = summary.view
+
+    summary.tracks = [trackA, trackB]
+    let texts = labelTexts(in: summary.view)
+    #expect(!texts.contains(where: { $0.contains("Multiple Kinds") }))
   }
 }
