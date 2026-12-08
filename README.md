@@ -112,8 +112,9 @@ the tests.
 
 The marketing version is `MARKETING_VERSION` in `Project.swift` (currently
 `0.1.1`). `CURRENT_PROJECT_VERSION` (`2`) is `CFBundleVersion`. GitHub
-Actions builds two ad-hoc-signed packages on every push to `main`, pull
-request, manual run, and version tag (`v*`):
+Actions builds `AudioTag-<version>-arm64` on every push to `main` and pull
+request, and builds both variants sequentially on version tags (`v*`) and manual
+runs:
 
 - `AudioTag-<version>-arm64` — Apple Silicon
 - `AudioTag-<version>-universal` — Apple Silicon and Intel (`arm64` + `x86_64`)

@@ -25,7 +25,7 @@ on:
 
 concurrency:
   group: macos-build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -36,22 +36,9 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.variant }})
+    name: Build
     runs-on: macos-26
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: arm64
-            archs: arm64
-          - variant: universal
-            archs: arm64 x86_64
-
-    env:
-      VARIANT: ${{ matrix.variant }}
-      ARCHS_VALUE: ${{ matrix.archs }}
-      DERIVED_DATA: ${{ github.workspace }}/build/DerivedData
+    timeout-minutes: 90
 
     steps:
       - name: Check out
@@ -108,7 +95,6 @@ jobs:
 
       # Fixture-based unit tests only; they must not open the network.
       - name: Test
-        if: matrix.variant == 'arm64'
         run: |
           set -euo pipefail
           xcodebuild test \
@@ -119,27 +105,19 @@ jobs:
             CODE_SIGN_IDENTITY=- \
             | xcbeautify --quieter
 
-      - name: Build
+      - name: Build (arm64)
+        env:
+          DERIVED_DATA: ${{ github.workspace }}/build/DerivedData-arm64
         run: |
           set -euo pipefail
-
-          # Empty EXCLUDED_ARCHS so Apple Silicon runners don't drop x86_64
-          # from the universal build. arm64-only excludes Intel.
-          # Do not pass -arch: xcodebuild rejects it with -destination.
-          if [[ "$VARIANT" == "arm64" ]]; then
-            EXCLUDED="x86_64"
-          else
-            EXCLUDED=""
-          fi
-
           xcodebuild build \
             -workspace AudioTag.xcworkspace \
             -scheme AudioTag \
             -configuration Release \
             -destination generic/platform=macOS \
             -derivedDataPath "$DERIVED_DATA" \
-            ARCHS="$ARCHS_VALUE" \
-            EXCLUDED_ARCHS="$EXCLUDED" \
+            ARCHS="arm64" \
+            EXCLUDED_ARCHS="x86_64" \
             ONLY_ACTIVE_ARCH=NO \
             BUILD_ACTIVE_RESOURCES_ONLY=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
@@ -148,19 +126,65 @@ jobs:
             CODE_SIGN_IDENTITY=- \
             | xcbeautify --quieter
 
-      - name: Package and verify architectures
-        id: package
+      - name: Package and verify architectures (arm64)
+        id: package-arm64
         env:
-          APP_PATH: ${{ env.DERIVED_DATA }}/Build/Products/Release/AudioTag.app
+          VARIANT: arm64
+          ARCHS_VALUE: arm64
+          DERIVED_DATA: ${{ github.workspace }}/build/DerivedData-arm64
+          APP_PATH: ${{ github.workspace }}/build/DerivedData-arm64/Build/Products/Release/AudioTag.app
         run: bash scripts/ci-package-macos.sh
 
-      - name: Upload ${{ matrix.variant }} artifacts
+      - name: Upload arm64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.asset_stem }}
+          name: ${{ steps.package-arm64.outputs.asset_stem }}
           path: |
-            dist/${{ steps.package.outputs.asset_stem }}.zip
-            dist/${{ steps.package.outputs.asset_stem }}.dmg
+            dist/${{ steps.package-arm64.outputs.asset_stem }}.zip
+            dist/${{ steps.package-arm64.outputs.asset_stem }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Build (universal)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          DERIVED_DATA: ${{ github.workspace }}/build/DerivedData-universal
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -workspace AudioTag.xcworkspace \
+            -scheme AudioTag \
+            -configuration Release \
+            -destination generic/platform=macOS \
+            -derivedDataPath "$DERIVED_DATA" \
+            ARCHS="arm64 x86_64" \
+            EXCLUDED_ARCHS="" \
+            ONLY_ACTIVE_ARCH=NO \
+            BUILD_ACTIVE_RESOURCES_ONLY=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=- \
+            | xcbeautify --quieter
+
+      - name: Package and verify architectures (universal)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        id: package-universal
+        env:
+          VARIANT: universal
+          ARCHS_VALUE: arm64 x86_64
+          DERIVED_DATA: ${{ github.workspace }}/build/DerivedData-universal
+          APP_PATH: ${{ github.workspace }}/build/DerivedData-universal/Build/Products/Release/AudioTag.app
+        run: bash scripts/ci-package-macos.sh
+
+      - name: Upload universal artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package-universal.outputs.asset_stem }}
+          path: |
+            dist/${{ steps.package-universal.outputs.asset_stem }}.zip
+            dist/${{ steps.package-universal.outputs.asset_stem }}.dmg
           if-no-files-found: error
           compression-level: 0
 
