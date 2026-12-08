@@ -43,8 +43,8 @@ let project = Project(
         "SWIFT_VERSION": "6.0",
         // MARKETING_VERSION is the user-facing version and must match a v* git tag.
         // CURRENT_PROJECT_VERSION is CFBundleVersion; increase it by 1 on every release.
-        "MARKETING_VERSION": "0.1.1",
-        "CURRENT_PROJECT_VERSION": "2",
+        "MARKETING_VERSION": "0.1.2",
+        "CURRENT_PROJECT_VERSION": "3",
       ])
     ),
     .target(

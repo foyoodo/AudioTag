@@ -111,7 +111,7 @@ the tests.
 ## CI builds
 
 The marketing version is `MARKETING_VERSION` in `Project.swift` (currently
-`0.1.1`). `CURRENT_PROJECT_VERSION` (`2`) is `CFBundleVersion`. GitHub
+`0.1.2`). `CURRENT_PROJECT_VERSION` (`3`) is `CFBundleVersion`. GitHub
 Actions builds `AudioTag-<version>-arm64` on every push to `main` and pull
 request, and builds both variants sequentially on version tags (`v*`) and manual
 runs:
@@ -119,9 +119,9 @@ runs:
 - `AudioTag-<version>-arm64` — Apple Silicon
 - `AudioTag-<version>-universal` — Apple Silicon and Intel (`arm64` + `x86_64`)
 
-On a `v*` tag the files are `AudioTag-0.1.1-arm64.zip` (and `.dmg`); the tag
+On a `v*` tag the files are `AudioTag-0.1.2-arm64.zip` (and `.dmg`); the tag
 must match `MARKETING_VERSION` or the workflow fails. Other builds append the
-short commit SHA, for example `AudioTag-0.1.1-abc1234-arm64.zip`. Download them
+short commit SHA, for example `AudioTag-0.1.2-abc1234-arm64.zip`. Download them
 from the workflow run's artifacts. On a `v*` tag the same files are attached to
 the [GitHub Release](https://github.com/foyoodo/AudioTag/releases).
 
