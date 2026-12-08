@@ -25,6 +25,15 @@ enum TrackSource: Hashable {
     case .folder(let url): FileManager.default.displayName(atPath: url.path)
     }
   }
+
+  var symbolName: String {
+    switch self {
+    case .allFiles: "music.note.list"
+    case .edited: "square.and.pencil"
+    case .openedFiles: "doc.on.doc"
+    case .folder: "folder"
+    }
+  }
 }
 
 /// A folder in the sidebar, or a file in one: what's in a folder, its subfolders and the audio
@@ -65,6 +74,26 @@ final class FileNode {
 
   /// Its children, where they've been listed, without listing them.
   var listedChildren: [FileNode]? { loadedChildren }
+
+  /// Walks down from this node to `url`, optionally expanding intermediate directories.
+  func descendant(
+    for url: URL, loadedOnly: Bool = false, onExpand: ((FileNode) -> Void)? = nil
+  ) -> FileNode? {
+    let url = url.standardizedFileURL
+    guard url == self.url || url.path.hasPrefix(self.url.path + "/") else { return nil }
+    var node = self
+    while node.url != url {
+      if !loadedOnly { onExpand?(node) }
+      let candidates = loadedOnly ? node.listedChildren : node.children
+      guard
+        let child = candidates?.first(where: {
+          $0.url == url || url.path.hasPrefix($0.url.path + "/")
+        })
+      else { return nil }
+      node = child
+    }
+    return node
+  }
 
   /// Lists its children afresh, if they've been listed, keeping the nodes of those still there,
   /// with what's been listed of them.

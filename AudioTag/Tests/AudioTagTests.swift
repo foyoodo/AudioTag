@@ -334,6 +334,152 @@ final class SourcesTests {
   }
 }
 
+@Suite("Sidebar")
+@MainActor
+final class SidebarModelTests {
+  private let folder: URL
+  private let suiteName = "SidebarModelTests.\(UUID())"
+  private let defaults: UserDefaults
+
+  init() throws {
+    folder =
+      FileManager.default.temporaryDirectory.appending(path: "SidebarModelTests/\(UUID())")
+      .standardizedFileURL
+    try FileManager.default.createDirectory(
+      at: folder.appending(path: "Music/Album"), withIntermediateDirectories: true)
+    try Data().write(to: folder.appending(path: "Music/Album/track.mp3"))
+    try Data().write(to: folder.appending(path: "loose.mp3"))
+    defaults = UserDefaults(suiteName: suiteName)!
+  }
+
+  deinit {
+    UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+    try? FileManager.default.removeItem(at: folder)
+  }
+
+  @Test("Source items and empty-folders placeholder reflect current sources")
+  func sourceItemsAndPlaceholder() {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    model.syncRoots()
+
+    #expect(model.sourceItems.map(\.source) == [.allFiles, .edited])
+    #expect(model.numberOfChildren(of: model.foldersSection) == 1)
+    let placeholder = model.child(0, of: model.foldersSection)
+    #expect(placeholder is SidebarModel.PlaceholderItem)
+    #expect(!model.isSelectable(placeholder))
+    #expect(!model.isGroupItem(placeholder))
+
+    sources.add([folder.appending(path: "loose.mp3")])
+    #expect(model.sourceItems.map(\.source) == [.allFiles, .edited, .openedFiles])
+
+    sources.add([folder.appending(path: "Music")])
+    model.syncRoots()
+    #expect(model.numberOfChildren(of: model.foldersSection) == 1)
+    #expect(model.child(0, of: model.foldersSection) is FileNode)
+  }
+
+  @Test("syncRoots reuses existing available nodes and updates when folders change")
+  func syncRootsReuse() {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    let music = folder.appending(path: "Music").standardizedFileURL
+    sources.add([music])
+    model.syncRoots()
+    let firstNode = model.roots.first
+    #expect(firstNode?.url == music)
+
+    model.syncRoots()
+    #expect(model.roots.first === firstNode)
+
+    sources.remove(music)
+    model.syncRoots()
+    #expect(model.roots.isEmpty)
+  }
+
+  @Test("Tree lookup finds nested files and only expands when loadedOnly is false")
+  func nodeLookup() {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    let music = folder.appending(path: "Music").standardizedFileURL
+    let album = folder.appending(path: "Music/Album").standardizedFileURL
+    let track = folder.appending(path: "Music/Album/track.mp3").standardizedFileURL
+    sources.add([music])
+    model.syncRoots()
+
+    #expect(model.node(for: track, loadedOnly: true) == nil)
+
+    var expanded: [URL] = []
+    let found = model.node(for: track) { expanded.append($0.url) }
+    #expect(found?.url == track)
+    #expect(expanded == [music, album])
+    #expect(model.node(for: track, loadedOnly: true) === found)
+  }
+
+  @Test("Persistent objects keep section keys and restore nested nodes")
+  func persistentObjects() {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    let music = folder.appending(path: "Music").standardizedFileURL
+    let track = folder.appending(path: "Music/Album/track.mp3").standardizedFileURL
+    sources.add([music])
+    model.syncRoots()
+
+    #expect(model.persistentObject(for: model.librarySection) as? String == "Library")
+    #expect(model.persistentObject(for: model.foldersSection) as? String == "Folders")
+    #expect(model.item(forPersistentObject: "Library") as AnyObject === model.librarySection)
+    #expect(model.item(forPersistentObject: "Folders") as AnyObject === model.foldersSection)
+
+    let node = model.node(for: track)
+    let key = model.persistentObject(for: node)
+    #expect(key as? String == track.path)
+    #expect(model.item(forPersistentObject: key!) as AnyObject === node)
+  }
+
+  @Test("Drag-and-drop move validation rejects roots, self/descendants, and same-folder drops")
+  func dragMoveValidation() throws {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    let music = folder.appending(path: "Music").standardizedFileURL
+    let other = folder.appending(path: "Music/Other").standardizedFileURL
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    sources.add([music])
+    model.syncRoots()
+
+    let musicNode = try #require(model.node(for: music))
+    let albumNode = try #require(model.node(for: folder.appending(path: "Music/Album")))
+    let otherNode = try #require(model.node(for: other))
+    let trackURL = folder.appending(path: "Music/Album/track.mp3").standardizedFileURL
+
+    #expect(!model.canMove([music], into: otherNode))
+    #expect(!model.canMove([albumNode.url], into: albumNode))
+    #expect(!model.canMove([trackURL], into: albumNode))
+    #expect(model.canMove([trackURL], into: otherNode))
+    #expect(model.dropFolder(for: musicNode) === musicNode)
+    let trackNode = try #require(model.node(for: trackURL))
+    #expect(model.dropFolder(for: trackNode) === albumNode)
+  }
+
+  @Test("Selection persistence round-trips sources and file paths")
+  func selectionPersistence() {
+    let sources = Sources(defaults: defaults)
+    let model = SidebarModel(sources: sources, defaults: defaults)
+    let track = folder.appending(path: "Music/Album/track.mp3").standardizedFileURL
+
+    #expect(model.savedSelection() == .source(.allFiles))
+    model.saveSelection(model.editedItem)
+    #expect(model.savedSelection() == .source(.edited))
+    model.saveSelection(model.openedFilesItem)
+    #expect(model.savedSelection() == .source(.openedFiles))
+
+    sources.add([folder.appending(path: "Music")])
+    model.syncRoots()
+    let node = model.node(for: track)
+    model.saveSelection(node)
+    #expect(model.savedSelection() == .file(track))
+  }
+}
+
 @Suite("Dates")
 struct TagDateTests {
   @Test(

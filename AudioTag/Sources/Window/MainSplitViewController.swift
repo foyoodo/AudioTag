@@ -49,6 +49,9 @@ final class MainSplitViewController: NSSplitViewController {
     sidebar.onClearOpenedFiles = { [weak self] in
       Task { await self?.clearOpenedFiles() }
     }
+    sidebar.onOpen = { [weak self] urls in
+      self?.open(urls)
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(filesDidChange), name: FileOperations.didChangeNotification,
       object: fileOperations)

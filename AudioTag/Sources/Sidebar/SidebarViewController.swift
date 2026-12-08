@@ -11,42 +11,15 @@ import AppKit
 /// user browses, with the audio and video files in them, which can be renamed, moved between
 /// folders, and moved to the Trash, as can folders, and folders made.
 final class SidebarViewController: NSViewController {
-  /// A row of the sidebar: one of the library's sources.
-  @MainActor
-  private final class SourceItem {
-    let source: TrackSource
-
-    init(_ source: TrackSource) {
-      self.source = source
-    }
-  }
-
-  private enum Section: String, CaseIterable {
-    case library = "Library"
-    case folders = "Folders"
-  }
-
-  /// Where the item selected is kept, as `allFiles`, `edited`, `openedFiles`, or a path.
-  private static let selectionKey = "SelectedSource"
-
   private let library: Library
   private let sources: Sources
   private let fileOperations: FileOperations
   private let thumbnails: ArtworkThumbnails
+  private let model: SidebarModel
   private let outlineView = SidebarOutlineView()
-  private let allFilesItem = SourceItem(.allFiles)
-  private let editedItem = SourceItem(.edited)
-  private let openedFilesItem = SourceItem(.openedFiles)
-  private var roots: [FileNode] = []
   /// Whether the selection is changing to follow the track list, rather than to change what it
   /// shows.
   private var isFollowingTrackList = false
-
-  /// The library's sources: Opened Files only where there are some.
-  private var sourceItems: [SourceItem] {
-    sources.files.isEmpty
-      ? [allFilesItem, editedItem] : [allFilesItem, editedItem, openedFilesItem]
-  }
 
   /// Told of the source selected, and of the file, where a file is: its folder is the source.
   var onSelect: ((TrackSource?, URL?) -> Void)?
@@ -54,6 +27,8 @@ final class SidebarViewController: NSViewController {
   var onRemoveFolder: ((URL) -> Void)?
   /// Told to clear all individually opened files.
   var onClearOpenedFiles: (() -> Void)?
+  /// Told of folders or audio files dropped onto the sidebar from Finder.
+  var onOpen: (([URL]) -> Void)?
 
   init(
     library: Library, sources: Sources, fileOperations: FileOperations,
@@ -63,6 +38,7 @@ final class SidebarViewController: NSViewController {
     self.sources = sources
     self.fileOperations = fileOperations
     self.thumbnails = thumbnails
+    model = SidebarModel(sources: sources)
     super.init(nibName: nil, bundle: nil)
   }
 
@@ -77,7 +53,7 @@ final class SidebarViewController: NSViewController {
 
   var selectedSource: TrackSource? {
     switch selectedItem {
-    case let item as SourceItem: item.source
+    case let item as SidebarModel.SourceItem: item.source
     case let node as FileNode:
       .folder(node.isDirectory ? node.url : node.url.deletingLastPathComponent())
     default: nil
@@ -97,6 +73,8 @@ final class SidebarViewController: NSViewController {
     outlineView.headerView = nil
     outlineView.style = .sourceList
     outlineView.floatsGroupRows = false
+    outlineView.intercellSpacing = NSSize(width: 0, height: 1)
+    outlineView.indentationPerLevel = 14
     outlineView.dataSource = self
     outlineView.delegate = self
     outlineView.autosaveName = "Sidebar"
@@ -116,22 +94,24 @@ final class SidebarViewController: NSViewController {
     scrollView.hasVerticalScroller = true
     scrollView.drawsBackground = false
     scrollView.autohidesScrollers = true
+    scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-    let addButton = NSButton(
-      image: NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Folder")!,
-      target: nil, action: #selector(AppDelegate.openDocument(_:)))
-    addButton.isBordered = false
-    addButton.toolTip = "Add a folder to the sidebar"
+    let footerView = SidebarFooterView()
+    footerView.translatesAutoresizingMaskIntoConstraints = false
 
-    let bottomBar = NSStackView(views: [addButton])
-    bottomBar.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 8, right: 12)
-
-    let stack = NSStackView(views: [scrollView, bottomBar])
-    stack.orientation = .vertical
-    stack.spacing = 0
-    stack.alignment = .leading
-    scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-    view = stack
+    let container = NSView()
+    container.addSubview(scrollView)
+    container.addSubview(footerView)
+    NSLayoutConstraint.activate([
+      scrollView.topAnchor.constraint(equalTo: container.topAnchor),
+      scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      scrollView.bottomAnchor.constraint(equalTo: footerView.topAnchor),
+      footerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      footerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      footerView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+    ])
+    view = container
   }
 
   override func viewDidLoad() {
@@ -150,12 +130,9 @@ final class SidebarViewController: NSViewController {
       self, selector: #selector(thumbnailDidMake(_:)),
       name: ArtworkThumbnails.didMakeNotification, object: thumbnails)
     reloadRoots()
-    let saved = UserDefaults.standard.string(forKey: Self.selectionKey)
-    switch saved {
-    case "allFiles", nil: select(.allFiles)
-    case "edited": select(.edited)
-    case "openedFiles": select(.openedFiles)
-    case let path?: reveal(URL(filePath: path))
+    switch model.savedSelection() {
+    case .source(let source): select(source)
+    case .file(let url): reveal(url)
     }
     if outlineView.selectedRow < 0 { select(.allFiles) }
   }
@@ -167,7 +144,7 @@ final class SidebarViewController: NSViewController {
   func select(_ source: TrackSource) -> Bool {
     switch source {
     case .folder(let folder): reveal(folder)
-    default: select(item: sourceItems.first { $0.source == source })
+    default: select(item: model.sourceItems.first { $0.source == source })
     }
   }
 
@@ -208,55 +185,23 @@ final class SidebarViewController: NSViewController {
 
   /// The node of `url`, with the folders it's in expanded.
   private func revealedNode(for url: URL) -> FileNode? {
-    let url = url.standardizedFileURL
-    guard var node = roots.first(where: { $0.url == sources.folder(containing: url) }) else {
-      return nil
-    }
-    while node.url != url {
-      outlineView.expandItem(node)
-      guard
-        let child = node.children.first(where: {
-          url.path.hasPrefix($0.url.path + "/") || $0.url == url
-        })
-      else { return nil }
-      node = child
-    }
-    return node
+    model.node(for: url) { [outlineView] in outlineView.expandItem($0) }
   }
 
   /// The node of `url`, where the folders it's in have been listed.
   private func listedNode(for url: URL) -> FileNode? {
-    let url = url.standardizedFileURL
-    guard
-      var node = roots.first(where: {
-        url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/")
-      })
-    else { return nil }
-    while node.url != url {
-      guard
-        let child = node.listedChildren?.first(where: {
-          url.path.hasPrefix($0.url.path + "/") || $0.url == url
-        })
-      else { return nil }
-      node = child
-    }
-    return node
+    model.node(for: url, loadedOnly: true)
   }
 
   private func reloadRoots() {
     let selected = selectedItem
-    let existing = Dictionary(roots.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
-    roots = sources.folders.map { entry in
-      entry.isAvailable
-        ? existing[entry.url] ?? FileNode(url: entry.url, isDirectory: true)
-        : FileNode(url: entry.url, isDirectory: true, isAvailable: false)
-    }
+    model.syncRoots()
     outlineView.reloadData()
-    for section in Section.allCases { outlineView.expandItem(section.rawValue) }
+    for section in model.sections { outlineView.expandItem(section) }
     let reselected: Bool =
       switch selected {
       case let node as FileNode: reveal(node.url)
-      case let item as SourceItem: select(item.source)
+      case let item as SidebarModel.SourceItem: select(item.source)
       default: false
       }
     if !reselected || outlineView.selectedRow < 0 { select(.allFiles) }
@@ -292,13 +237,13 @@ final class SidebarViewController: NSViewController {
   // MARK: Thumbnails and counts
 
   @objc private func tracksDidChange(_ notification: Notification) {
-    let row = outlineView.row(forItem: editedItem)
+    let row = outlineView.row(forItem: model.editedItem)
     if row >= 0,
       let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? SourceCell
     {
       cell.badge = library.modifiedTracks.count
     }
-    // Their artwork may have been edited.
+    // Their artwork or modified status may have changed.
     let changed = Set((notification.userInfo?[Library.tracksKey] as? [Track] ?? []).map(\.url))
     refreshVisibleFiles { changed.contains($0) }
   }
@@ -308,7 +253,7 @@ final class SidebarViewController: NSViewController {
     refreshVisibleFiles { $0 == track.url }
   }
 
-  /// Shows the icons of the files shown that `matches`, as they are now.
+  /// Shows the icons and edited indicators of the visible files matching `matches`.
   private func refreshVisibleFiles(where matches: (URL) -> Bool) {
     let rows = outlineView.rows(in: outlineView.visibleRect)
     for row in rows.lowerBound..<rows.upperBound {
@@ -328,15 +273,21 @@ final class SidebarViewController: NSViewController {
     }
     cell.textField?.isEditable = !node.isRoot && node.isAvailable
     cell.textField?.delegate = self
+    cell.isUnavailable = !node.isAvailable
     cell.toolTip =
       node.isAvailable
       ? node.url.path
       : "AudioTag can’t reach “\(node.url.path)”. Remove it, and add it again if it was moved."
     if node.isDirectory {
-      cell.setIcon(thumbnail: nil, symbol: node.isAvailable ? "folder" : "exclamationmark.triangle")
-    } else {
+      cell.isEdited = false
       cell.setIcon(
-        thumbnail: thumbnails.image(for: library.track(for: node.url)),
+        thumbnail: nil,
+        symbol: node.isAvailable ? "folder" : "exclamationmark.triangle.fill")
+    } else {
+      let track = library.track(for: node.url)
+      cell.isEdited = track.isModified
+      cell.setIcon(
+        thumbnail: thumbnails.image(for: track),
         symbol: node.isVideo ? "film" : "music.note")
     }
   }
@@ -405,7 +356,7 @@ final class SidebarViewController: NSViewController {
   @discardableResult
   private func deleteSelection() -> Bool {
     switch selectedItem {
-    case let item as SourceItem where item.source == .openedFiles:
+    case let item as SidebarModel.SourceItem where item.source == .openedFiles:
       onClearOpenedFiles?()
       return true
     case let node as FileNode where node.isRoot:
@@ -429,7 +380,7 @@ extension SidebarViewController: NSMenuItemValidation {
       return !sources.files.isEmpty
     case #selector(NSText.delete(_:)):
       switch selectedItem {
-      case let item as SourceItem: return item.source == .openedFiles
+      case let item as SidebarModel.SourceItem: return item.source == .openedFiles
       case let node as FileNode: return node.isRoot
       default: return false
       }
@@ -460,7 +411,7 @@ extension SidebarViewController: NSTextFieldDelegate {
     let row = outlineView.row(for: textField)
     textField.abortEditing()
     if let node = outlineView.item(atRow: row) as? FileNode,
-      let cell = textField.superview as? FileCell
+      let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? FileCell
     {
       configure(cell, for: node)
     }
@@ -486,57 +437,23 @@ extension SidebarViewController: NSTextFieldDelegate {
 
 extension SidebarViewController: NSOutlineViewDataSource {
   func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-    switch item {
-    case nil: Section.allCases.count
-    case let section as String:
-      section == Section.library.rawValue ? sourceItems.count : roots.count
-    case let node as FileNode: node.children.count
-    default: 0
-    }
+    model.numberOfChildren(of: item)
   }
 
   func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-    switch item {
-    case nil: Section.allCases[index].rawValue
-    case let section as String:
-      section == Section.library.rawValue ? sourceItems[index] : roots[index]
-    case let node as FileNode: node.children[index]
-    default: fatalError("No children of \(String(describing: item))")
-    }
+    model.child(index, of: item)
   }
 
   func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-    switch item {
-    case is String: true
-    case let node as FileNode: node.isDirectory && !node.children.isEmpty
-    default: false
-    }
+    model.isExpandable(item)
   }
 
   func outlineView(_ outlineView: NSOutlineView, persistentObjectForItem item: Any?) -> Any? {
-    switch item {
-    case let section as String: section
-    case let node as FileNode: node.url.path
-    default: nil
-    }
+    model.persistentObject(for: item)
   }
 
   func outlineView(_ outlineView: NSOutlineView, itemForPersistentObject object: Any) -> Any? {
-    guard let value = object as? String else { return nil }
-    if let section = Section(rawValue: value) { return section.rawValue }
-    let url = URL(filePath: value).standardizedFileURL
-    guard var node = roots.first(where: { $0.url == sources.folder(containing: url) }) else {
-      return nil
-    }
-    while node.url != url {
-      guard
-        let child = node.children.first(where: {
-          url.path.hasPrefix($0.url.path + "/") || $0.url == url
-        })
-      else { return nil }
-      node = child
-    }
-    return node
+    model.item(forPersistentObject: object)
   }
 
   func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> (
@@ -546,8 +463,8 @@ extension SidebarViewController: NSOutlineViewDataSource {
   }
 
   /// Files and folders dragged from the sidebar, or the track list, are moved into the folder
-  /// they're dropped on, or the one the file they're dropped on is in; folders dragged from
-  /// elsewhere, as from the Finder, are added to the sidebar.
+  /// they're dropped on, or the one the file they're dropped on is in; folders and audio files
+  /// dragged from elsewhere, as from the Finder, are opened in the app.
   func outlineView(
     _ outlineView: NSOutlineView, validateDrop info: any NSDraggingInfo, proposedItem item: Any?,
     proposedChildIndex index: Int
@@ -555,13 +472,15 @@ extension SidebarViewController: NSOutlineViewDataSource {
     let urls = Self.fileURLs(on: info.draggingPasteboard)
     guard !urls.isEmpty else { return [] }
     if isFromThisWindow(info) {
-      guard let folder = dropFolder(for: item), canMove(urls, into: folder) else { return [] }
+      guard let folder = model.dropFolder(for: item), model.canMove(urls, into: folder) else {
+        return []
+      }
       outlineView.setDropItem(folder, dropChildIndex: NSOutlineViewDropOnItemIndex)
       return .move
     }
-    guard urls.contains(where: Self.isDirectory) else { return [] }
+    guard SidebarModel.isSupportedExternalDrop(urls) else { return [] }
     outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
-    return .link
+    return .copy
   }
 
   func outlineView(
@@ -570,39 +489,19 @@ extension SidebarViewController: NSOutlineViewDataSource {
   ) -> Bool {
     let urls = Self.fileURLs(on: info.draggingPasteboard)
     if isFromThisWindow(info) {
-      guard let folder = dropFolder(for: item) else { return false }
+      guard let folder = model.dropFolder(for: item) else { return false }
       fileOperations.perform(in: view.window) {
         try fileOperations.move(urls, into: folder.url, undoManager: view.window?.undoManager)
       }
       return true
     }
-    let folders = urls.filter(Self.isDirectory)
-    sources.add(folders)
-    if let first = folders.first { reveal(first) }
-    return !folders.isEmpty
+    guard SidebarModel.isSupportedExternalDrop(urls) else { return false }
+    onOpen?(urls)
+    return true
   }
 
   private func isFromThisWindow(_ info: any NSDraggingInfo) -> Bool {
     (info.draggingSource as? NSView)?.window === view.window
-  }
-
-  /// The folder what's dropped on `item` goes in: the folder, or the one the file is in.
-  private func dropFolder(for item: Any?) -> FileNode? {
-    guard let node = item as? FileNode, node.isAvailable else { return nil }
-    return node.isDirectory ? node : node.parent
-  }
-
-  /// Whether the files and folders can be moved into `folder`: none is a folder of the
-  /// sidebar's own, none is the folder or a folder it's in, and not all are in it already.
-  private func canMove(_ urls: [URL], into folder: FileNode) -> Bool {
-    let rootPaths = Set(roots.map(\.url.path))
-    let folderPath = folder.url.path
-    return
-      urls.allSatisfy { url in
-        let path = url.standardizedFileURL.path
-        return !rootPaths.contains(path) && folderPath != path && !folderPath.hasPrefix(path + "/")
-      }
-      && urls.contains { $0.deletingLastPathComponent().standardizedFileURL.path != folderPath }
   }
 
   private static func fileURLs(on pasteboard: NSPasteboard) -> [URL] {
@@ -610,45 +509,44 @@ extension SidebarViewController: NSOutlineViewDataSource {
       forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     return (urls as? [URL] ?? []).map(\.standardizedFileURL)
   }
-
-  private static func isDirectory(_ url: URL) -> Bool {
-    (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-  }
 }
 
 // MARK: Delegate
 
 extension SidebarViewController: NSOutlineViewDelegate {
   func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool {
-    item is String
+    model.isGroupItem(item)
   }
 
   func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-    !(item is String)
+    model.isSelectable(item)
+  }
+
+  func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+    switch item {
+    case is SidebarModel.SectionItem: 22
+    case is SidebarModel.PlaceholderItem: 24
+    default: 26
+    }
   }
 
   func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any)
     -> NSView?
   {
     switch item {
-    case let section as String:
+    case let section as SidebarModel.SectionItem:
       let identifier = NSUserInterfaceItemIdentifier("Header")
       let cell =
-        outlineView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView
-        ?? {
-          let cell = NSTableCellView()
-          cell.identifier = identifier
-          let textField = NSTextField(labelWithString: "")
-          textField.translatesAutoresizingMaskIntoConstraints = false
-          cell.addSubview(textField)
-          cell.textField = textField
-          NSLayoutConstraint.activate([
-            textField.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-            textField.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-          ])
-          return cell
-        }()
-      cell.textField?.stringValue = section
+        outlineView.makeView(withIdentifier: identifier, owner: nil) as? SectionHeaderCell
+        ?? SectionHeaderCell(identifier: identifier)
+      cell.textField?.stringValue = section.title
+      return cell
+    case let placeholder as SidebarModel.PlaceholderItem:
+      let identifier = NSUserInterfaceItemIdentifier("Placeholder")
+      let cell =
+        outlineView.makeView(withIdentifier: identifier, owner: nil) as? PlaceholderCell
+        ?? PlaceholderCell(identifier: identifier)
+      cell.textField?.stringValue = placeholder.message
       return cell
     case let node as FileNode:
       let identifier = NSUserInterfaceItemIdentifier("File")
@@ -657,27 +555,26 @@ extension SidebarViewController: NSOutlineViewDelegate {
         ?? FileCell(identifier: identifier)
       configure(cell, for: node)
       return cell
-    case let item as SourceItem:
+    case let item as SidebarModel.SourceItem:
       let identifier = NSUserInterfaceItemIdentifier("Source")
       let cell =
         outlineView.makeView(withIdentifier: identifier, owner: nil) as? SourceCell
         ?? SourceCell(identifier: identifier)
       cell.textField?.stringValue = item.source.title
+      cell.imageView?.image = NSImage(
+        systemSymbolName: item.source.symbolName, accessibilityDescription: nil)
       switch item.source {
-      case .allFiles:
-        cell.imageView?.image = NSImage(
-          systemSymbolName: "music.note.list", accessibilityDescription: nil)
+      case .allFiles, .folder:
+        cell.clearAction()
         cell.badge = 0
       case .edited:
-        cell.imageView?.image = NSImage(
-          systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
+        cell.clearAction()
         cell.badge = library.modifiedTracks.count
       case .openedFiles:
-        cell.imageView?.image = NSImage(
-          systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
         cell.badge = sources.files.count
-      case .folder:
-        cell.badge = 0
+        cell.setAction(symbol: "xmark.circle.fill", toolTip: "Clear Opened Files") { [weak self] in
+          self?.onClearOpenedFiles?()
+        }
       }
       return cell
     default:
@@ -687,19 +584,7 @@ extension SidebarViewController: NSOutlineViewDelegate {
 
   func outlineViewSelectionDidChange(_ notification: Notification) {
     guard !isFollowingTrackList else { return }
-    let selected: String? =
-      switch selectedItem {
-      case let item as SourceItem:
-        switch item.source {
-        case .allFiles: "allFiles"
-        case .edited: "edited"
-        case .openedFiles: "openedFiles"
-        case .folder(let url): url.path
-        }
-      case let node as FileNode: node.url.path
-      default: nil
-      }
-    UserDefaults.standard.set(selected, forKey: Self.selectionKey)
+    model.saveSelection(selectedItem)
     let node = selectedItem as? FileNode
     onSelect?(selectedSource, node.flatMap { $0.isDirectory ? nil : $0.url })
   }
@@ -711,7 +596,7 @@ extension SidebarViewController: NSMenuDelegate {
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
     let clickedItem = outlineView.item(atRow: outlineView.clickedRow)
-    if let item = clickedItem as? SourceItem, item.source == .openedFiles {
+    if let item = clickedItem as? SidebarModel.SourceItem, item.source == .openedFiles {
       menu.addItem(
         withTitle: "Clear Opened Files", action: #selector(clearOpenedFiles(_:)),
         keyEquivalent: ""
